@@ -77,7 +77,8 @@ service cloud.firestore {
     }
     
     match /config/{configId} {
-      allow create, update: if request.resource.data.keys().hasAll(['maxGoals', 'weights', 'championshipWeights']);
+      // App usa championshipPhaseWeights (não championshipWeights)
+      allow create, update: if request.resource.data.keys().hasAll(['maxGoals', 'weights', 'championshipPhaseWeights']);
       allow delete: if true; // Permitir deletar configurações
     }
     
@@ -136,7 +137,7 @@ match /players/{playerId} {
 
 ### Passo 2: Aplicar Regras Intermediárias
 
-Cole as regras da **Opção 2** acima.
+Cole as regras da **Opção 2** acima. **Importante:** a regra de `config` deve exigir `championshipPhaseWeights` (e não `championshipWeights`), pois o app salva pesos por campeonato e fase nesse campo. Se você tinha uma regra antiga com `championshipWeights`, ao salvar configurações de pontuação aparecerá "Missing or insufficient permissions" — atualize para `championshipPhaseWeights`.
 
 ### Passo 3: Publicar
 

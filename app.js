@@ -116,10 +116,11 @@ let players = []; // Elenco do Flamengo
 let config = {
     maxGoals: 20,
     weights: {
-        exactScore: 10,      // Cravar placar exato
-        correctResult: 3,    // Acertar vitória/empate/derrota
-        correctGoals: 2,     // Acertar número de gols de um time
-        correctScorers: 5    // Acertar marcadores (por gol)
+        exactScore: 10,       // Cravar placar exato
+        resultPlusGoals: 20,  // Acertar resultado + gols de um time
+        correctResult: 3,     // Acertar vitória/empate/derrota
+        correctGoals: 2,      // Acertar número de gols de um time
+        correctScorers: 5     // Acertar marcadores (por gol)
     },
     // Pesos por campeonato e fase (estrutura: championshipPhaseWeights[campeonato][fase])
     // O peso "regular" de cada campeonato é o que era o peso do campeonato anteriormente
@@ -371,6 +372,10 @@ function setupRealtimeListeners() {
             }
             
             config = { ...config, ...configDoc };
+            // Garantir peso resultPlusGoals para configs antigas do Firestore
+            if (config.weights && config.weights.resultPlusGoals == null) {
+                config.weights.resultPlusGoals = 20;
+            }
             if (document.getElementById('config-tab').classList.contains('active')) {
                 renderConfig();
             }
@@ -492,7 +497,8 @@ function setupEventListeners() {
     document.getElementById('submit-game')?.addEventListener('click', saveGame);
     document.getElementById('add-player-btn')?.addEventListener('click', addPlayer);
     document.getElementById('send-invite-btn')?.addEventListener('click', sendInvite);
-    document.getElementById('save-config')?.addEventListener('click', saveConfig);
+    document.getElementById('save-config')?.addEventListener('click', showConfigSaveConfirmModal);
+    document.getElementById('config-save-confirm-btn')?.addEventListener('click', onConfirmConfigSave);
     document.getElementById('import-games-btn')?.addEventListener('click', parseImportData);
     document.getElementById('confirm-import-btn')?.addEventListener('click', confirmImport);
     document.getElementById('cancel-import-btn')?.addEventListener('click', () => {
@@ -1917,6 +1923,10 @@ function renderBets() {
                             <span class="breakdown-label">Placar Exato:</span>
                             <span class="breakdown-value">${details.exactScore.toFixed(1)}</span>
                         </div>
+                        <div class="breakdown-item ${details.resultPlusGoals > 0 ? 'has-points' : 'no-points'}">
+                            <span class="breakdown-label">Resultado + Gols:</span>
+                            <span class="breakdown-value">${(details.resultPlusGoals || 0).toFixed(1)}</span>
+                        </div>
                         <div class="breakdown-item ${details.correctResult > 0 ? 'has-points' : 'no-points'}">
                             <span class="breakdown-label">Resultado:</span>
                             <span class="breakdown-value">${details.correctResult.toFixed(1)}</span>
@@ -2075,11 +2085,12 @@ function calculatePoints(bet, game) {
     const breakdown = [];
     const breakdownDetails = {
         exactScore: 0,
+        resultPlusGoals: 0,
         correctResult: 0,
         correctGoals: 0,
         correctScorers: 0
     };
-    let hasScoredMainCriteria = false; // Flag para indicar se já pontuou por um dos 3 critérios principais
+    let hasScoredMainCriteria = false; // Flag para indicar se já pontuou por um dos critérios principais
 
     // 1. Cravar resultado (placar exato) - PRIORIDADE MÁXIMA
     // Se acertou o placar exato, NÃO pode pontuar por resultado ou gols de um time
@@ -2091,25 +2102,35 @@ function calculatePoints(bet, game) {
         hasScoredMainCriteria = true; // Já pontuou, não pode pontuar pelos outros critérios
     }
 
-    // 2. Acertar resultado (vitória/empate/derrota)
+    const betResult = bet.flamengoScore > bet.opponentScore ? 'win' : 
+                     bet.flamengoScore < bet.opponentScore ? 'loss' : 'draw';
+    const gameResult = game.flamengoScore > game.opponentScore ? 'win' : 
+                      game.flamengoScore < game.opponentScore ? 'loss' : 'draw';
+    const correctFlamengoGoals = bet.flamengoScore === game.flamengoScore;
+    const correctOpponentGoals = bet.opponentScore === game.opponentScore;
+
+    // 2. Resultado + gols de um time (acertar vitória/empate/derrota E acertar pelo menos um número de gols)
     // Só pontua se NÃO acertou placar exato
-    if (!hasScoredMainCriteria) {
-        const betResult = bet.flamengoScore > bet.opponentScore ? 'win' : 
-                         bet.flamengoScore < bet.opponentScore ? 'loss' : 'draw';
-        const gameResult = game.flamengoScore > game.opponentScore ? 'win' : 
-                          game.flamengoScore < game.opponentScore ? 'loss' : 'draw';
-        
-        if (betResult === gameResult) {
-            const resultPoints = weights.correctResult * totalMultiplier;
-            points += resultPoints;
-            breakdownDetails.correctResult = resultPoints;
-            breakdown.push('Resultado');
-            hasScoredMainCriteria = true; // Já pontuou, não pode pontuar por gols de um time
-        }
+    if (!hasScoredMainCriteria && betResult === gameResult && (correctFlamengoGoals || correctOpponentGoals)) {
+        const resultPlusGoalsPoints = (weights.resultPlusGoals ?? 20) * totalMultiplier;
+        points += resultPlusGoalsPoints;
+        breakdownDetails.resultPlusGoals = resultPlusGoalsPoints;
+        breakdown.push('Resultado + gols de um time');
+        hasScoredMainCriteria = true;
     }
 
-    // 3. Acertar número de gols de um dos times
-    // Só pontua se NÃO acertou placar exato E NÃO acertou resultado
+    // 3. Acertar resultado (vitória/empate/derrota) - só resultado, sem gols
+    // Só pontua se NÃO acertou placar exato e NÃO acertou resultado+gols
+    if (!hasScoredMainCriteria && betResult === gameResult) {
+        const resultPoints = weights.correctResult * totalMultiplier;
+        points += resultPoints;
+        breakdownDetails.correctResult = resultPoints;
+        breakdown.push('Resultado');
+        hasScoredMainCriteria = true; // Já pontuou, não pode pontuar por gols de um time
+    }
+
+    // 4. Acertar número de gols de um dos times (sem acertar resultado)
+    // Só pontua se NÃO acertou placar exato, NÃO resultado+gols e NÃO resultado
     if (!hasScoredMainCriteria) {
         let goalsPoints = 0;
         if (bet.flamengoScore === game.flamengoScore) {
@@ -2126,7 +2147,7 @@ function calculatePoints(bet, game) {
         }
     }
 
-    // 4. Acertar marcadores - SEMPRE CUMULATIVO (pode somar com qualquer um dos 3 critérios acima)
+    // 5. Acertar marcadores - SEMPRE CUMULATIVO (pode somar com qualquer um dos 3 critérios acima)
     // Pontuação por marcadores é independente e sempre somada
     if (game.scorers && game.scorers.length > 0 && bet.scorers && bet.scorers.length > 0) {
         const correctScorers = bet.scorers.filter(sId => game.scorers.includes(sId)).length;
@@ -2978,6 +2999,7 @@ function renderParticipantBreakdownChart(userId, userBets, finishedGames) {
     
     const breakdown = {
         'Placar Exato': 0,
+        'Resultado + Gols': 0,
         'Resultado': 0,
         'Gols de um Time': 0,
         'Marcadores': 0
@@ -2991,6 +3013,7 @@ function renderParticipantBreakdownChart(userId, userBets, finishedGames) {
             const breakdownParts = breakdownStr.split(', ').filter(p => p);
             breakdownParts.forEach(type => {
                 if (type.includes('Placar exato')) breakdown['Placar Exato']++;
+                else if (type.includes('Resultado + gols')) breakdown['Resultado + Gols']++;
                 else if (type.includes('Resultado')) breakdown['Resultado']++;
                 else if (type.includes('Gols de um time')) breakdown['Gols de um Time']++;
                 else if (type.includes('marcador')) breakdown['Marcadores']++;
@@ -3023,6 +3046,7 @@ function renderParticipantBreakdownChart(userId, userBets, finishedGames) {
                 data: data,
                 backgroundColor: [
                     '#c8102e',
+                    '#8b1538',
                     '#000000',
                     '#333333',
                     '#666666'
@@ -3082,6 +3106,13 @@ function renderConfig() {
                     <small>Acertar o placar completo (ex: 2x1)</small>
                 </label>
                 <input type="number" id="config-exact-score" value="${config.weights.exactScore}" min="1">
+            </div>
+            <div class="config-item">
+                <label>
+                    <strong>Resultado + Gols de um Time</strong><br>
+                    <small>Acertar vitória/empate/derrota do Flamengo E acertar o número de gols de pelo menos um dos times</small>
+                </label>
+                <input type="number" id="config-result-plus-goals" value="${config.weights.resultPlusGoals ?? 20}" min="1">
             </div>
             <div class="config-item">
                 <label>
@@ -3161,6 +3192,24 @@ function renderConfig() {
     }, 100);
 }
 
+function showConfigSaveConfirmModal() {
+    const modal = document.getElementById('config-save-confirm-modal');
+    if (!modal) return;
+    const bsModal = typeof bootstrap !== 'undefined' && bootstrap.Modal.getInstance(modal)
+        ? bootstrap.Modal.getInstance(modal)
+        : new bootstrap.Modal(modal, { backdrop: true, keyboard: true });
+    bsModal.show();
+}
+
+function onConfirmConfigSave() {
+    const modal = document.getElementById('config-save-confirm-modal');
+    if (modal && typeof bootstrap !== 'undefined') {
+        const bsModal = bootstrap.Modal.getInstance(modal);
+        if (bsModal) bsModal.hide();
+    }
+    saveConfig();
+}
+
 async function saveConfig() {
     // Coletar pesos por campeonato e fase
     const championshipPhaseWeights = {};
@@ -3178,6 +3227,7 @@ async function saveConfig() {
         maxGoals: parseInt(document.getElementById('config-max-goals').value),
         weights: {
             exactScore: parseInt(document.getElementById('config-exact-score').value),
+            resultPlusGoals: parseInt(document.getElementById('config-result-plus-goals').value) || 20,
             correctResult: parseInt(document.getElementById('config-correct-result').value),
             correctGoals: parseInt(document.getElementById('config-correct-goals').value),
             correctScorers: parseInt(document.getElementById('config-correct-scorers').value)
@@ -3193,6 +3243,7 @@ async function saveConfig() {
             await setDoc(doc(db, 'config', 'main'), newConfig);
             showAlert('Configurações salvas com sucesso!', 'success', 'Sucesso');
             renderConfig(); // Recarregar para mostrar valores atualizados
+            recalculateAllScores(); // Recalcular pontuações dos jogos finalizados com as novas regras
         } catch (error) {
             console.error('Erro ao salvar configurações:', error);
             showAlert('Erro ao salvar configurações. Verifique o console para mais detalhes.', 'error', 'Erro');
@@ -3200,7 +3251,14 @@ async function saveConfig() {
     } else {
         showAlert('Configurações salvas!', 'success', '✅ Sucesso');
         renderConfig();
+        recalculateAllScores();
     }
+}
+
+/** Recalcula pontuações de todos os jogos finalizados com a config atual (ex.: após alterar pesos). */
+function recalculateAllScores() {
+    calculateRanking(); // Atualiza classificação
+    renderGames();      // Atualiza pontos exibidos em cada jogo
 }
 
 function renderAdminGames() {

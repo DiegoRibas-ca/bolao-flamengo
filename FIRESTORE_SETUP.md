@@ -134,6 +134,7 @@ config/
     maxGoals: number (obrigatório) - Máximo de gols permitidos por palpite
     weights: map (obrigatório) - Objeto com os pesos de pontuação:
       exactScore: number - Pontos por placar exato
+      resultPlusGoals: number - Pontos por acertar resultado E gols de um time (opcional; padrão 20)
       correctResult: number - Pontos por acertar resultado (vitória/empate/derrota)
       correctGoals: number - Pontos por acertar gols de um time
       correctScorers: number - Pontos por cada marcador acertado
@@ -148,6 +149,7 @@ config/
   "maxGoals": 20,
   "weights": {
     "exactScore": 10,
+    "resultPlusGoals": 20,
     "correctResult": 5,
     "correctGoals": 3,
     "correctScorers": 2
@@ -378,7 +380,7 @@ service cloud.firestore {
     }
     
     match /config/{configId} {
-      allow write: if request.resource.data.keys().hasAll(['maxGoals', 'weights', 'championshipWeights']);
+      allow write: if request.resource.data.keys().hasAll(['maxGoals', 'weights', 'championshipPhaseWeights']);
     }
     
     match /users/{userId} {
