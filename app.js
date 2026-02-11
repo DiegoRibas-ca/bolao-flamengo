@@ -162,6 +162,7 @@ let config = {
 };
 let db = null;
 let unsubscribeFunctions = {}; // Armazenar funções de unsubscribe
+let lastGameStatusSyncTime = 0; // Throttle: próximo → ao vivo (máx. 1x a cada 2 min)
 
 // Inicialização
 document.addEventListener('DOMContentLoaded', () => {
@@ -262,6 +263,8 @@ function setupRealtimeListeners() {
         
         // Atualizar flag de jogo ao vivo
         updateLiveGameFlag();
+        // Sincronizar status: próximo → ao vivo quando o horário de início já passou (só para admin)
+        syncGameStatusToLive();
         
         if (document.getElementById('games-view').classList.contains('active')) {
             renderGames();
@@ -821,6 +824,44 @@ function updateLiveGameFlag() {
     } else {
         // Ocultar flag
         liveGameFlag.style.display = 'none';
+    }
+}
+
+/** Intervalo mínimo entre execuções da sincronização próximo → ao vivo (ms). */
+const GAME_STATUS_SYNC_INTERVAL_MS = 2 * 60 * 1000;
+
+/**
+ * Sincroniza status dos jogos: atualiza de "próximo" para "ao vivo" quando o horário
+ * de início já passou. Qualquer usuário logado dispara a checagem (throttle 2 min).
+ * A escrita no Firestore só é permitida para admin pelas regras atuais; se quiser
+ * que qualquer usuário atualize, use uma Cloud Function callable (AUTOMACAO_STATUS_JOGO.md).
+ * Horário: o app cadastra o início do jogo em Brasília (America/Sao_Paulo); a comparação
+ * usa instantes UTC (start <= now), então está alinhada ao horário de Brasília.
+ */
+async function syncGameStatusToLive() {
+    if (!db || !currentUser) return;
+    const now = Date.now();
+    if (lastGameStatusSyncTime > 0 && now - lastGameStatusSyncTime < GAME_STATUS_SYNC_INTERVAL_MS) return;
+    lastGameStatusSyncTime = now;
+
+    const upcoming = games.filter(g => g.status === 'upcoming');
+    if (upcoming.length === 0) return;
+
+    // "Agora" em instante UTC (equivale ao mesmo momento em Brasília)
+    const nowInstant = new Date();
+    const toLive = [];
+    for (const game of upcoming) {
+        const start = game.date?.toDate ? game.date.toDate() : new Date(game.date);
+        if (start <= nowInstant) toLive.push(game);
+    }
+    if (toLive.length === 0) return;
+
+    try {
+        const { updateDoc, doc } = window.firebaseFunctions;
+        await Promise.all(toLive.map(game => updateDoc(doc(db, 'games', game.id), { status: 'live' })));
+        console.log(`[syncGameStatusToLive] ${toLive.length} jogo(s) atualizado(s) para "ao vivo".`);
+    } catch (err) {
+        console.warn('[syncGameStatusToLive] Erro ao atualizar status:', err);
     }
 }
 
