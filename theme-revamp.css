@@ -1641,3 +1641,53 @@ header h1 {
     .podium-name { font-size: 11.5px; }
     .podium-points small { display: none; }
 }
+
+/* ------------------------------------------------------------
+   FIX MOBILE: nada pode alargar a página
+   - O grid dos gráficos tinha minmax(400px, 1fr) e itens com
+     min-width:auto; a linha de chips (nowrap) esticava o card para
+     ~800px e a página inteira ficava mais larga que a tela. Aí o
+     navegador dava zoom out e a barra fixa de baixo sumia.
+   ------------------------------------------------------------ */
+.charts-section {
+    grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr));
+}
+
+.charts-section > .chart-container,
+#participant-charts-container > .chart-container {
+    min-width: 0;
+}
+
+.chart-header-with-filters,
+.chart-filters,
+.filter-group,
+.chart-legend,
+.evo-controls,
+.chart-canvas-wrap {
+    min-width: 0;
+    max-width: 100%;
+}
+
+.championship-checkboxes {
+    min-width: 0;
+    max-width: 100%;
+}
+
+@media (max-width: 768px) {
+    .charts-section {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    /* Rede de segurança: nenhum elemento solto pode criar rolagem lateral na página.
+       `clip` (diferente de `hidden`) não cria contêiner de rolagem e preserva o sticky. */
+    html,
+    body {
+        max-width: 100%;
+        overflow-x: clip;
+    }
+
+    /* Seletor de pontos/posição e atalhos quebram linha em vez de esticar */
+    .evo-controls .seg-toggle {
+        max-width: 100%;
+    }
+}
