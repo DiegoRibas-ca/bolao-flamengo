@@ -3673,3 +3673,327 @@ main {
         font-size: 14px;
     }
 }
+
+
+/* ============================================================
+   CLASSIFICAÇÃO: colunas congeladas (# e Participante), troféu
+   com número e coluna de Auditoria
+   ============================================================ */
+#ranking-table {
+    --col-rank-w: 60px;
+    --col-name-w: 160px;
+    overflow: visible; /* overflow:hidden quebra position: sticky */
+}
+
+#ranking-table-container {
+    -webkit-overflow-scrolling: touch;
+}
+
+/* Sem "zoom" no hover: transform em <tr> atrapalha as colunas sticky */
+#ranking-table tbody tr:hover {
+    transform: none;
+}
+
+/* Coluna 1 (#) e 2 (Participante) congeladas */
+#ranking-table thead th:nth-child(1),
+#ranking-table tbody td:nth-child(1),
+#ranking-table thead th:nth-child(2),
+#ranking-table tbody td:nth-child(2) {
+    position: sticky;
+    box-sizing: border-box;
+}
+
+#ranking-table thead th:nth-child(1),
+#ranking-table tbody td:nth-child(1) {
+    left: 0;
+    width: var(--col-rank-w);
+    min-width: var(--col-rank-w);
+    max-width: var(--col-rank-w);
+}
+
+#ranking-table thead th:nth-child(2),
+#ranking-table tbody td:nth-child(2) {
+    left: var(--col-rank-w);
+    width: var(--col-name-w);
+    min-width: var(--col-name-w);
+    max-width: var(--col-name-w);
+    box-shadow: 3px 0 5px -2px rgba(0, 0, 0, 0.18);
+}
+
+/* Fundo opaco para o conteúdo não aparecer por trás ao rolar */
+#ranking-table thead th:nth-child(1),
+#ranking-table thead th:nth-child(2) {
+    z-index: 12;
+    background: var(--flamengo-red);
+}
+
+#ranking-table tbody td:nth-child(1),
+#ranking-table tbody td:nth-child(2) {
+    z-index: 5;
+    background: #ffffff;
+}
+
+#ranking-table tbody tr:hover td:nth-child(1),
+#ranking-table tbody tr:hover td:nth-child(2) {
+    background: #fff5f5;
+}
+
+/* Troféu: 🏆 + número */
+.trophy-cell .trophy-count {
+    display: inline-block;
+    font-size: 15px;
+    font-weight: 800;
+    color: #8a6d00;
+    white-space: nowrap;
+}
+
+/* Coluna Auditoria na classificação */
+#ranking-table .audit-col-cell {
+    text-align: center;
+    font-weight: 700;
+    font-size: 15px;
+    padding: 12px 8px;
+    /* mesma largura das colunas de campeonato (.score-cell) */
+    min-width: 90px;
+    max-width: 120px;
+    width: 110px;
+}
+
+#ranking-table #audit-header {
+    min-width: 90px;
+    max-width: 120px;
+    width: 110px;
+}
+
+.audit-negative {
+    color: #c8102e;
+}
+
+.audit-zero {
+    color: #aaa;
+}
+
+/* ============================================================
+   WIDGET DE AUDITORIA
+   ============================================================ */
+.audit-section {
+    background: white;
+    border-radius: 16px;
+    padding: 20px;
+    margin-top: 24px;
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
+    border-left: 5px solid var(--flamengo-red);
+}
+
+.audit-section-header h3 {
+    margin: 0 0 6px;
+    font-size: 1.2em;
+    color: var(--flamengo-red);
+}
+
+.audit-section-header p {
+    margin: 0 0 14px;
+    font-size: 13px;
+    line-height: 1.45;
+    color: #555;
+}
+
+.audit-empty {
+    margin: 0;
+    color: #777;
+    font-size: 14px;
+}
+
+.audit-table-scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+.audit-table {
+    --audit-name-w: 150px;
+    border-collapse: separate;
+    border-spacing: 0;
+    width: 100%;
+    font-size: 14px;
+}
+
+.audit-table th,
+.audit-table td {
+    padding: 10px 12px;
+    text-align: center;
+    white-space: nowrap;
+    border-bottom: 1px solid #f0f0f0;
+    background: #fff;
+}
+
+.audit-table thead th {
+    background: #f7f7f7;
+    color: #333;
+    font-size: 12px;
+    font-weight: 700;
+    border-bottom: 2px solid #e5e5e5;
+    vertical-align: bottom;
+}
+
+.audit-table .audit-game-th {
+    padding: 10px 8px;
+    cursor: help;
+    outline: none;
+}
+
+.audit-game-th span {
+    display: block;
+    /* largura fixa: nomes longos são cortados com reticências */
+    width: 76px;
+    margin: 0 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.audit-game-opp {
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+}
+
+.audit-game-date {
+    font-weight: 500;
+    color: #888;
+    font-size: 11px;
+}
+
+/* Primeira coluna (participante) congelada */
+.audit-table .audit-name-th,
+.audit-table .audit-name-cell {
+    position: sticky;
+    left: 0;
+    z-index: 3;
+    text-align: left;
+    width: var(--audit-name-w);
+    min-width: var(--audit-name-w);
+    max-width: var(--audit-name-w);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-sizing: border-box;
+    box-shadow: 3px 0 5px -2px rgba(0, 0, 0, 0.15);
+}
+
+.audit-table .audit-name-cell {
+    font-weight: 700;
+    color: #1a1a1a;
+}
+
+.audit-table .audit-total-th,
+.audit-table .audit-total-cell {
+    font-weight: 800;
+    border-left: 2px solid #e5e5e5;
+}
+
+.audit-table .audit-total-cell {
+    background: #fafafa;
+}
+
+.audit-cell.has-tip {
+    cursor: help;
+    font-weight: 700;
+    background: #fff5f5;
+    outline: none;
+}
+
+.audit-cell.has-tip:hover,
+.audit-cell.has-tip:focus {
+    background: #ffe3e6;
+}
+
+.audit-tooltip {
+    position: fixed;
+    z-index: 10000;
+    max-width: 280px;
+    padding: 10px 12px;
+    background: #1a1a1a;
+    color: #fff;
+    font-size: 12px;
+    line-height: 1.45;
+    border-radius: 8px;
+    white-space: pre-line;
+    pointer-events: none;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.15s;
+}
+
+.audit-tooltip.visible {
+    opacity: 1;
+    visibility: visible;
+}
+
+@media (max-width: 768px) {
+    #ranking-table {
+        --col-rank-w: 44px;
+        --col-name-w: 112px;
+    }
+
+    #ranking-table .rank-cell {
+        font-size: 14px;
+    }
+
+    #ranking-table .audit-col-cell,
+    #ranking-table #audit-header {
+        min-width: 70px;
+        max-width: 100px;
+        width: 90px;
+        font-size: 13px;
+        padding: 10px 6px;
+    }
+
+    #ranking-table .player-name-cell {
+        max-width: var(--col-name-w);
+    }
+
+    .trophy-cell .trophy-count {
+        font-size: 13px;
+    }
+
+    .audit-section {
+        padding: 14px 10px;
+    }
+
+    .audit-table {
+        --audit-name-w: 110px;
+        font-size: 12px;
+    }
+
+    .audit-table th,
+    .audit-table td {
+        padding: 8px 8px;
+    }
+
+    .audit-table .audit-game-th {
+        padding: 8px 6px;
+    }
+
+    .audit-game-th span {
+        width: 62px;
+    }
+}
+
+@media (max-width: 480px) {
+    #ranking-table {
+        --col-rank-w: 38px;
+        --col-name-w: 100px;
+    }
+
+    #ranking-table .audit-col-cell,
+    #ranking-table #audit-header {
+        min-width: 60px;
+        max-width: 80px;
+        width: 70px;
+        font-size: 11px;
+        padding: 8px 4px;
+    }
+
+    .audit-table {
+        --audit-name-w: 96px;
+    }
+}

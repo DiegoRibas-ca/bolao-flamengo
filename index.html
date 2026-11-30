@@ -13,6 +13,11 @@
     <!-- Bootstrap CSS -->
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="styles.css?v=1.0.4">
+    <!-- THEME REVAMP (experimento visual): para reverter, apague tudo entre este comentário e "/THEME REVAMP" -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="theme-revamp.css?v=9">
+    <!-- /THEME REVAMP -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
     <!-- Choices.js para select com busca -->
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/choices.js@10.2.0/public/assets/styles/choices.min.css">
@@ -100,6 +105,7 @@
                     <div class="view-header">
                         <h2>Classificação Geral</h2>
                     </div>
+                    <div id="podium" class="podium"></div>
                     <div id="ranking-table-container">
                         <table id="ranking-table" class="results-table">
                             <thead id="ranking-thead">
@@ -108,6 +114,7 @@
                                     <th>Participante</th>
                                     <th id="cravudinhas-header">🏆</th>
                                     <!-- Headers de campeonatos serão adicionados dinamicamente -->
+                                    <th id="audit-header">Auditoria</th>
                                     <th id="total-header">Total</th>
                                 </tr>
                             </thead>
@@ -115,10 +122,30 @@
                             </tbody>
                         </table>
                     </div>
+                    <div id="audit-section" class="audit-section">
+                        <div class="audit-section-header">
+                            <h3>🔍 Auditoria de Pontuação</h3>
+                            <p>Correção de jogos em que um marcador repetido no palpite pontuou mais vezes do que ele marcou na partida. Os valores negativos já estão somados na coluna <strong>Auditoria</strong> e no <strong>Total</strong> da classificação. Toque (ou passe o mouse) em um valor para ver o detalhe.</p>
+                        </div>
+                        <div id="audit-section-body">
+                            <p class="audit-empty">Carregando auditoria...</p>
+                        </div>
+                    </div>
                     <div class="charts-section">
                         <div class="chart-container">
                             <div class="chart-header-with-filters">
                                 <h3>Evolução da Disputa</h3>
+                                <div class="evo-controls">
+                                    <div id="evolution-mode-toggle" class="seg-toggle" role="group" aria-label="Tipo de gráfico">
+                                        <button type="button" data-mode="points" class="active">Pontos</button>
+                                        <button type="button" data-mode="position">Posição</button>
+                                    </div>
+                                    <div id="evolution-quick" class="seg-toggle seg-toggle-light" role="group" aria-label="Quem mostrar">
+                                        <button type="button" data-quick="top5">Top 5</button>
+                                        <button type="button" data-quick="me" id="evolution-quick-me">Só eu</button>
+                                        <button type="button" data-quick="all">Todos</button>
+                                    </div>
+                                </div>
                                 <div class="chart-filters">
                                     <div class="filter-group">
                                         <label>Filtro de Data:</label>
@@ -139,7 +166,9 @@
                             <div id="evolution-legend" class="chart-legend">
                                 <!-- Legenda será preenchida dinamicamente -->
                             </div>
-                            <canvas id="evolution-chart"></canvas>
+                            <div class="chart-canvas-wrap chart-canvas-wrap-tall">
+                                <canvas id="evolution-chart"></canvas>
+                            </div>
                             <div id="evolution-placeholder" class="chart-placeholder" style="display: none;">
                                 <p>📊 Aguardando dados suficientes para exibir gráfico de evolução</p>
                             </div>
@@ -160,13 +189,13 @@
                             <div class="col-12 col-md-auto ms-md-auto">
                                 <div class="row g-2 w-100">
                                     <div class="col-auto flex-grow-1">
-                                        <select id="championship-filter" class="form-select">
+                                        <select id="championship-filter" class="form-select" autocomplete="off">
                                             <option value="">Todos os campeonatos</option>
                                         </select>
                                     </div>
                                     <div class="col-auto flex-grow-1">
-                                        <select id="status-filter" class="form-select">
-                                            <option value="">Todos os status</option>
+                                        <select id="status-filter" class="form-select" autocomplete="off">
+                                            <option value="">Próximos e ao vivo</option>
                                             <option value="upcoming">Próximos</option>
                                             <option value="live">Ao vivo</option>
                                             <option value="finished">Finalizados</option>
@@ -184,7 +213,10 @@
             <div id="my-bets-view" class="view">
                 <div class="view-background"></div>
                 <div class="view-content">
-                    <h2>Meus Palpites</h2>
+                    <div class="view-header">
+                        <h2>Meus Palpites</h2>
+                    </div>
+                    <div id="my-bets-summary" class="my-summary"></div>
                     <div id="bets-list"></div>
                 </div>
             </div>
@@ -498,11 +530,33 @@
                 <h2 id="participant-charts-title">Análise do Participante</h2>
                 <span class="close">&times;</span>
             </div>
+            <div id="participant-stats" class="pstats"></div>
             <div id="participant-charts-container">
                 <div class="chart-container">
                     <h3>Evolução de Pontos</h3>
                     <canvas id="participant-evolution-chart"></canvas>
                     <div id="participant-evolution-placeholder" class="chart-placeholder" style="display: none;">
+                        <p>📊 Aguardando dados suficientes</p>
+                    </div>
+                </div>
+                <div class="chart-container pchart-wide">
+                    <div class="pchart-head">
+                        <h3>Pontos por Jogo</h3>
+                        <div id="participant-games-toggle" class="seg-toggle seg-toggle-light" role="group" aria-label="Quantidade de jogos">
+                            <button type="button" data-range="15" class="active">Últimos 15</button>
+                            <button type="button" data-range="all">Todos</button>
+                        </div>
+                    </div>
+                    <div class="chart-canvas-wrap"><canvas id="participant-games-chart"></canvas></div>
+                    <div id="participant-games-placeholder" class="chart-placeholder" style="display: none;">
+                        <p>📊 Aguardando dados suficientes</p>
+                    </div>
+                </div>
+                <div class="chart-container">
+                    <h3>Perfil de Acertos</h3>
+                    <p class="chart-sub">% dos jogos em que acertou cada critério, comparado com a média do grupo</p>
+                    <div class="chart-canvas-wrap"><canvas id="participant-radar-chart"></canvas></div>
+                    <div id="participant-radar-placeholder" class="chart-placeholder" style="display: none;">
                         <p>📊 Aguardando dados suficientes</p>
                     </div>
                 </div>
@@ -668,6 +722,6 @@
         </div>
     </div>
     
-    <script type="module" src="app.js?v=1.0.4"></script>
+    <script type="module" src="app.js?v=1.0.9-rv"></script>
 </body>
 </html>

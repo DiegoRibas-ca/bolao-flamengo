@@ -485,6 +485,12 @@ function setupEventListeners() {
     });
 
     // Filtros
+    // O navegador pode restaurar o valor do <select> depois de um refresh (autofill de formulário),
+    // deixando a tela diferente do estado real. Começamos sempre do padrão.
+    const initialChampFilter = document.getElementById('championship-filter');
+    const initialStatusFilter = document.getElementById('status-filter');
+    if (initialChampFilter) initialChampFilter.value = '';
+    if (initialStatusFilter) initialStatusFilter.value = '';
     document.getElementById('championship-filter')?.addEventListener('change', filterGames);
     document.getElementById('status-filter')?.addEventListener('change', filterGames);
     // Admin tabs
@@ -993,11 +999,22 @@ function updateChampionshipFilters() {
         `<option value="${champ.id}">${champ.name}</option>`
     ).join('');
 
+    // Reconstruir as opções apaga a seleção atual; guardamos e restauramos o valor
+    // (isso roda a cada atualização em tempo real de jogos/campeonatos).
+    const prevFilterValue = filter ? filter.value : '';
+    const prevGameFilterValue = gameFilter ? gameFilter.value : '';
+
     if (filter) {
         filter.innerHTML = '<option value="">Todos os campeonatos</option>' + options;
+        if (prevFilterValue && allChampIds.has(prevFilterValue)) {
+            filter.value = prevFilterValue;
+        }
     }
     if (gameFilter) {
         gameFilter.innerHTML = '<option value="">Selecione o campeonato</option>' + options;
+        if (prevGameFilterValue && allChampIds.has(prevGameFilterValue)) {
+            gameFilter.value = prevGameFilterValue;
+        }
     }
 }
 
@@ -1906,6 +1923,7 @@ function formatScorersWithTooltips(scorerIds) {
 
 function renderBets() {
     const container = document.getElementById('bets-list');
+    renderMyBetsSummary();
     
     if (bets.length === 0) {
         container.innerHTML = '<p>Você ainda não fez nenhum palpite.</p>';
@@ -2104,7 +2122,99 @@ function setupScorerTooltips() {
     });
 }
 
+// ============================================================
+// CORREÇÃO DE PONTUAÇÃO DE MARCADORES + AUDITORIA
+// ------------------------------------------------------------
+// Bug antigo: se o palpite repetia um marcador (ex.: "PE, PE") e o jogador
+// marcou só 1 gol, os dois palpites pontuavam. Regra correta: cada marcador
+// conta no máximo o número de gols que ele fez no jogo.
+//
+// Os jogos até a data de corte abaixo mantêm a pontuação ORIGINAL (com o bug)
+// nas colunas de campeonato. A diferença aparece na coluna/tabela "Auditoria"
+// (valores negativos) e é somada ao Total. Jogos depois do corte usam a regra
+// correta direto. Nada é reescrito no Firebase.
+// ============================================================
+// Fim do dia 29/11/2026 (horário de Brasília, UTC-3)
+const SCORER_FIX_LEGACY_CUTOFF = new Date('2026-11-30T02:59:59.999Z');
+
+function getGameDateObj(game) {
+    return game.date?.toDate ? game.date.toDate() : new Date(game.date);
+}
+
+// Jogo que ainda usa a pontuação original (com o bug) nas colunas de campeonato
+function isLegacyScoringGame(game) {
+    const d = getGameDateObj(game);
+    return !isNaN(d) && d <= SCORER_FIX_LEGACY_CUTOFF;
+}
+
+function countById(ids) {
+    const counts = {};
+    (ids || []).forEach(id => { counts[id] = (counts[id] || 0) + 1; });
+    return counts;
+}
+
+// Marcadores corretos conforme a regra ANTIGA (com bug): cada item do palpite
+// conta se o jogador marcou ao menos uma vez.
+function countCorrectScorersLegacy(betScorers, gameScorers) {
+    return (betScorers || []).filter(sId => (gameScorers || []).includes(sId)).length;
+}
+
+// Marcadores corretos conforme a regra CORRETA: cada jogador conta no máximo
+// o número de vezes que marcou no jogo.
+function countCorrectScorersFixed(betScorers, gameScorers) {
+    const betCounts = countById(betScorers);
+    const gameCounts = countById(gameScorers);
+    return Object.keys(betCounts).reduce((sum, id) => {
+        return sum + Math.min(betCounts[id], gameCounts[id] || 0);
+    }, 0);
+}
+
+// Detalhe dos marcadores contados a mais pela regra antiga:
+// [{ playerId, betCount, gameCount, extra }]
+function getExcessScorers(bet, game) {
+    const betCounts = countById(bet.scorers);
+    const gameCounts = countById(game.scorers);
+    const excess = [];
+    Object.keys(betCounts).forEach(id => {
+        const gameCount = gameCounts[id] || 0;
+        if (gameCount === 0) return; // não marcou: nunca pontuou
+        const extra = betCounts[id] - Math.min(betCounts[id], gameCount);
+        if (extra > 0) {
+            excess.push({ playerId: id, betCount: betCounts[id], gameCount, extra });
+        }
+    });
+    return excess;
+}
+
+// Pontuação com a regra corrigida
+function calculatePointsFixed(bet, game) {
+    return calculatePointsCore(bet, game, false);
+}
+
+// Pontuação com a regra original (com o bug dos marcadores repetidos)
+function calculatePointsLegacy(bet, game) {
+    return calculatePointsCore(bet, game, true);
+}
+
+// Pontuação "como foi concedida": original para jogos até a data de corte,
+// corrigida para os jogos seguintes.
 function calculatePoints(bet, game) {
+    return isLegacyScoringGame(game)
+        ? calculatePointsLegacy(bet, game)
+        : calculatePointsFixed(bet, game);
+}
+
+// Correção (valor <= 0) a ser aplicada sobre os pontos concedidos
+// de um palpite. Zero para jogos que já usam a regra correta.
+function getAuditDelta(bet, game) {
+    if (!isLegacyScoringGame(game)) return 0;
+    const fixed = calculatePointsFixed(bet, game).points;
+    const legacy = calculatePointsLegacy(bet, game).points;
+    const delta = Math.round((fixed - legacy) * 100) / 100;
+    return delta < 0 ? delta : 0;
+}
+
+function calculatePointsCore(bet, game, legacyScorers) {
     const champId = game.championship;
     const phase = game.phase || 'regular'; // Fallback para regular
     const weights = config.weights;
@@ -2191,7 +2301,9 @@ function calculatePoints(bet, game) {
     // 5. Acertar marcadores - SEMPRE CUMULATIVO (pode somar com qualquer um dos 3 critérios acima)
     // Pontuação por marcadores é independente e sempre somada
     if (game.scorers && game.scorers.length > 0 && bet.scorers && bet.scorers.length > 0) {
-        const correctScorers = bet.scorers.filter(sId => game.scorers.includes(sId)).length;
+        const correctScorers = legacyScorers
+            ? countCorrectScorersLegacy(bet.scorers, game.scorers)
+            : countCorrectScorersFixed(bet.scorers, game.scorers);
         if (correctScorers > 0) {
             const scorersPoints = correctScorers * weights.correctScorers * totalMultiplier;
             points += scorersPoints;
@@ -2216,6 +2328,7 @@ async function calculateRanking() {
             user: user,
             championships: {},
             total: 0,
+            audit: 0,
             cravudinhas: 0
         };
     });
@@ -2265,6 +2378,14 @@ async function calculateRanking() {
         });
     });
 
+    // Auditoria: correções (negativas) dos jogos que usaram a regra antiga de marcadores
+    const audit = computeScorerAudit(allBets);
+    Object.keys(audit.totals).forEach(userId => {
+        if (!userPoints[userId]) return;
+        userPoints[userId].audit = audit.totals[userId];
+        userPoints[userId].total += audit.totals[userId];
+    });
+
     // Converter para array e ordenar
     const ranking = Object.values(userPoints)
         .sort((a, b) => b.total - a.total);
@@ -2290,7 +2411,147 @@ async function calculateRanking() {
     });
     
     updateRankingTableHeaders(allChampionships);
+    lastRanking = ranking;
     renderRanking(ranking);
+    renderPodium(ranking);
+    renderAuditWidget(audit, ranking);
+    renderMyBetsSummary();
+}
+
+// Varre todos os jogos finalizados (regra antiga) e calcula, por jogo e por
+// participante, quantos pontos precisam ser descontados por marcadores repetidos.
+// Retorna { games: [{ game, entries: { userId: { delta, excess } } }], totals: { userId: soma } }
+function computeScorerAudit(allBets) {
+    const result = { games: [], totals: {} };
+
+    const legacyGames = games
+        .filter(g => g.status === 'finished' && isLegacyScoringGame(g))
+        .sort((a, b) => getGameDateObj(a) - getGameDateObj(b));
+
+    legacyGames.forEach(game => {
+        const entries = {};
+        allBets.filter(b => b.gameId === game.id).forEach(bet => {
+            const delta = getAuditDelta(bet, game);
+            if (delta >= 0) return;
+            entries[bet.userId] = { delta, excess: getExcessScorers(bet, game) };
+            result.totals[bet.userId] = Math.round(((result.totals[bet.userId] || 0) + delta) * 100) / 100;
+        });
+        if (Object.keys(entries).length > 0) {
+            result.games.push({ game, entries });
+        }
+    });
+
+    return result;
+}
+
+function formatAuditPoints(value) {
+    return value === 0 ? '–' : value.toFixed(2);
+}
+
+function getScorerLabel(playerId) {
+    const player = players.find(p => p.id === playerId);
+    return player ? (player.abbreviation || player.name) : '?';
+}
+
+// Renderiza o widget de auditoria na home (abaixo da classificação)
+function renderAuditWidget(audit, ranking) {
+    const container = document.getElementById('audit-section-body');
+    if (!container) return;
+
+    if (audit.games.length === 0) {
+        container.innerHTML = '<p class="audit-empty">Nenhuma correção necessária até o momento.</p>';
+        return;
+    }
+
+    const headerCells = audit.games.map(({ game }) => {
+        const d = getGameDateObj(game);
+        const dateStr = d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+        const opponent = game.opponent || 'Adversário';
+        const champ = championships.find(c => c.id === game.championship);
+        const fullDate = d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+        const headerTip = `Flamengo x ${opponent}\n${champ?.name ? champ.name + ' · ' : ''}${fullDate}`;
+        return `<th class="audit-game-th has-tip" tabindex="0" data-tip="${headerTip.replace(/"/g, '&quot;')}"><span class="audit-game-opp">${opponent}</span><span class="audit-game-date">${dateStr}</span></th>`;
+    }).join('');
+
+    const rows = ranking.map(item => {
+        const userId = item.user.id;
+        const cells = audit.games.map(({ game, entries }) => {
+            const entry = entries[userId];
+            if (!entry) return '<td class="audit-cell audit-zero">–</td>';
+            const lines = entry.excess.map(ex => {
+                const name = getScorerLabel(ex.playerId);
+                return `${name}: palpitou ${ex.betCount}x, marcou ${ex.gameCount}x (${ex.extra} a mais)`;
+            });
+            const tip = `${item.user.name} · vs ${game.opponent || 'Adversário'}\n${lines.join('\n')}\nCorreção: ${entry.delta.toFixed(2)} pts`;
+            return `<td class="audit-cell audit-negative has-tip" tabindex="0" data-tip="${tip.replace(/"/g, '&quot;')}">${entry.delta.toFixed(2)}</td>`;
+        }).join('');
+        const total = audit.totals[userId] || 0;
+        return `
+            <tr>
+                <td class="audit-name-cell">${item.user.name}</td>
+                ${cells}
+                <td class="audit-total-cell ${total < 0 ? 'audit-negative' : 'audit-zero'}">${formatAuditPoints(total)}</td>
+            </tr>
+        `;
+    }).join('');
+
+    container.innerHTML = `
+        <div class="audit-table-scroll">
+            <table class="audit-table">
+                <thead>
+                    <tr>
+                        <th class="audit-name-th">Participante</th>
+                        ${headerCells}
+                        <th class="audit-total-th">Total</th>
+                    </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+            </table>
+        </div>
+    `;
+
+    setupAuditTooltips(container);
+}
+
+// Tooltip flutuante (fica fora do container com scroll para não ser cortado)
+function setupAuditTooltips(container) {
+    let tip = document.getElementById('audit-tooltip');
+    if (!tip) {
+        tip = document.createElement('div');
+        tip.id = 'audit-tooltip';
+        tip.className = 'audit-tooltip';
+        document.body.appendChild(tip);
+
+        // Fechar ao tocar fora (mobile) ou rolar
+        document.addEventListener('click', (e) => {
+            if (!e.target.closest('.audit-table .has-tip')) tip.classList.remove('visible');
+        });
+        window.addEventListener('scroll', () => tip.classList.remove('visible'), true);
+    }
+
+    const show = (cell) => {
+        tip.textContent = cell.dataset.tip;
+        tip.classList.add('visible');
+        const rect = cell.getBoundingClientRect();
+        const tipRect = tip.getBoundingClientRect();
+        let left = rect.left + rect.width / 2 - tipRect.width / 2;
+        left = Math.max(8, Math.min(left, window.innerWidth - tipRect.width - 8));
+        let top = rect.top - tipRect.height - 8;
+        if (top < 8) top = rect.bottom + 8;
+        tip.style.left = `${left}px`;
+        tip.style.top = `${top}px`;
+    };
+
+    container.querySelectorAll('.has-tip').forEach(cell => {
+        cell.addEventListener('mouseenter', () => show(cell));
+        cell.addEventListener('mouseleave', () => tip.classList.remove('visible'));
+        cell.addEventListener('focus', () => show(cell));
+        cell.addEventListener('blur', () => tip.classList.remove('visible'));
+        cell.addEventListener('click', (e) => {
+            e.stopPropagation();
+            show(cell);
+        });
+    });
 }
 
 function renderRanking(ranking) {
@@ -2321,16 +2582,17 @@ function renderRanking(ranking) {
     tbody.innerHTML = ranking.map((item, index) => {
         const champScores = allChampionships.map(champ => {
             const score = item.championships[champ.id] || 0;
-            return `<td class="score-cell ${getScoreClass(score, ranking, champ.id)}">${score.toFixed(2)}</td>`;
+            return `<td class="score-cell ${getScoreClass(score, ranking, champ.id)}" style="--heat:${getScoreHeat(score, ranking, champ.id)}">${score.toFixed(2)}</td>`;
         }).join('');
 
         return `
             <tr class="ranking-row-clickable" onclick="openParticipantCharts('${item.user.id}')" title="Clique para ver análise completa">
                 <td class="rank-cell">${index + 1}º</td>
                 <td class="player-name-cell">${item.user.name}</td>
-                <td class="trophy-cell">${'🏆'.repeat(item.cravudinhas)}</td>
+                <td class="trophy-cell">${item.cravudinhas > 0 ? `<span class="trophy-count">🏆 ${item.cravudinhas}</span>` : ''}</td>
                 ${champScores}
-                <td class="score-cell ${getScoreClass(item.total, ranking, 'total')}">${item.total.toFixed(2)}</td>
+                <td class="audit-col-cell ${item.audit < 0 ? 'audit-negative' : 'audit-zero'}" title="${item.audit < 0 ? 'Correção por marcadores repetidos (ver tabela de auditoria abaixo)' : 'Sem correções'}">${formatAuditPoints(item.audit || 0)}</td>
+                <td class="score-cell ${getScoreClass(item.total, ranking, 'total')}" style="--heat:${getScoreHeat(item.total, ranking, 'total')}">${item.total.toFixed(2)}</td>
             </tr>
         `;
     }).join('');
@@ -2368,10 +2630,24 @@ function updateRankingTableHeaders(allChampionships) {
         return `<th id="${headerId}">${champ.name}</th>`;
     }).join('');
 
-    // Header do Total
+    // Header da Auditoria (correções de pontos) e do Total
+    const auditHeader = '<th id="audit-header" title="Correção de pontos por marcadores repetidos">Auditoria</th>';
     const totalHeader = '<th id="total-header">Total</th>';
 
-    theadRow.innerHTML = firstHeaders + champHeaders + totalHeader;
+    theadRow.innerHTML = firstHeaders + champHeaders + auditHeader + totalHeader;
+}
+
+// Intensidade (0 a 1) do valor dentro da coluna: alimenta o heatmap contínuo (--heat no CSS)
+function getScoreHeat(score, ranking, champId) {
+    if (ranking.length === 0) return 0.5;
+    const scores = ranking.map(r =>
+        champId === 'total' ? r.total : (r.championships[champId] || 0)
+    );
+    const max = Math.max(...scores);
+    const min = Math.min(...scores);
+    const range = max - min;
+    if (range === 0) return 0; // todos iguais: sem destaque
+    return Math.round(((score - min) / range) * 100) / 100;
 }
 
 function getScoreClass(score, ranking, champId) {
@@ -2398,6 +2674,9 @@ let evolutionChartInstance = null;
 let participantChartsInstances = {};
 let allEvolutionBets = []; // Armazenar todos os bets para o gráfico
 let evolutionChartData = null; // Armazenar dados processados
+let evolutionMode = 'points'; // 'points' | 'position'
+let evolutionVisibility = {}; // userId -> true/false (preferência do usuário nas linhas)
+let lastRanking = []; // Último ranking calculado (usado no pódio, Meus Palpites e análise)
 
 // Função para renderizar gráfico de evolução geral
 async function renderEvolutionChart(ranking) {
@@ -2484,44 +2763,67 @@ async function renderEvolutionChart(ranking) {
     // Preparar dados de evolução para TODOS os participantes
     const labels = [];
     const datasets = [];
-    
-    // Usar todos os participantes do ranking, não apenas top 10
-    ranking.forEach((item, index) => {
-        const userEvolution = [];
+
+    // 1) Pontos acumulados de cada participante, jogo a jogo
+    const evolutions = ranking.map(item => {
+        const series = [];
         let cumulativePoints = 0;
-        
         finishedGames.forEach(game => {
             const gameBet = allEvolutionBets.find(b => b.gameId === game.id && b.userId === item.user.id);
             if (gameBet) {
                 const result = calculatePoints(gameBet, game);
-                cumulativePoints += result.points;
+                cumulativePoints += result.points + getAuditDelta(gameBet, game);
             }
-            userEvolution.push(cumulativePoints);
+            series.push(Math.round(cumulativePoints * 100) / 100);
         });
-        
-        if (userEvolution.length > 0) {
-            const borderColor = index === 0 ? '#c8102e' : (index === 1 ? '#000000' : getColorForIndex(index));
-            // Converter cor hex para rgba com transparência
-            const hexToRgba = (hex, alpha) => {
-                const r = parseInt(hex.slice(1, 3), 16);
-                const g = parseInt(hex.slice(3, 5), 16);
-                const b = parseInt(hex.slice(5, 7), 16);
-                return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-            };
-            
-            datasets.push({
-                label: item.user.name,
-                data: userEvolution,
-                borderColor: borderColor,
-                backgroundColor: hexToRgba(borderColor, 0.1),
-                borderWidth: index < 3 ? 3 : 2,
-                tension: 0.4,
-                fill: false,
-                hidden: false // Inicialmente todas visíveis
-            });
-        }
+        return series;
     });
-    
+
+    // 2) Posição (1 = líder) após cada jogo; empates dividem a mesma posição
+    const positions = evolutions.map(series => series.map((pts, g) => {
+        let better = 0;
+        evolutions.forEach(other => { if (other[g] > pts) better++; });
+        return better + 1;
+    }));
+
+    const isPositionMode = evolutionMode === 'position';
+    const hexToRgba = (hex, alpha) => {
+        const r = parseInt(hex.slice(1, 3), 16);
+        const g = parseInt(hex.slice(3, 5), 16);
+        const b = parseInt(hex.slice(5, 7), 16);
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    };
+
+    ranking.forEach((item, index) => {
+        if (evolutions[index].length === 0) return;
+        const userId = item.user.id;
+        const isMe = !!(currentUser && currentUser.id === userId);
+        const defaultVisible = index < 5 || isMe;
+        const visible = evolutionVisibility[userId] !== undefined ? evolutionVisibility[userId] : defaultVisible;
+        const borderColor = index === 0 ? '#c8102e' : (index === 1 ? '#111827' : getColorForIndex(index));
+
+        datasets.push({
+            label: item.user.name,
+            userId: userId,
+            data: isPositionMode ? positions[index] : evolutions[index],
+            pointsData: evolutions[index],
+            positionData: positions[index],
+            borderColor: borderColor,
+            backgroundColor: hexToRgba(borderColor, 0.1),
+            borderWidth: isMe ? 4 : (index < 3 ? 3 : 2.5),
+            tension: 0.35,
+            cubicInterpolationMode: 'monotone', // evita "estourar" além do 1º/último lugar
+            clip: false,
+            fill: false,
+            pointRadius: 0,
+            pointHoverRadius: 5,
+            pointHoverBackgroundColor: borderColor,
+            pointHoverBorderColor: '#ffffff',
+            pointHoverBorderWidth: 2,
+            hidden: !visible
+        });
+    });
+
     // Criar labels com datas dos jogos e armazenar informações dos jogos
     const gameInfo = []; // Array para armazenar informações de cada jogo (adversário, data completa)
     finishedGames.forEach(game => {
@@ -2543,34 +2845,17 @@ async function renderEvolutionChart(ranking) {
         if (placeholder) placeholder.style.display = 'block';
         return;
     }
-    
-    // Calcular valores min/max para eixo Y dinâmico
-    let minY = 0;
-    let maxY = 0;
-    datasets.forEach(dataset => {
-        if (!dataset.hidden) {
-            const datasetMax = Math.max(...dataset.data);
-            const datasetMin = Math.min(...dataset.data);
-            if (datasetMax > maxY) maxY = datasetMax;
-            if (datasetMin < minY) minY = datasetMin;
-        }
-    });
-    
-    // Adicionar margem de 10% acima e abaixo
-    const yRange = maxY - minY;
-    const yPadding = yRange * 0.1 || 1;
-    minY = Math.max(0, minY - yPadding);
-    maxY = maxY + yPadding;
-    
-    // Arredondar para valores mais limpos
-    maxY = Math.ceil(maxY / 5) * 5; // Arredondar para múltiplos de 5
-    
+
+    // Eixo Y dinâmico (pontos) ou fixo invertido (posição)
+    const yRange = getEvolutionYRange(datasets, ranking.length);
+
     // Armazenar dados para uso na legenda e filtros
-    evolutionChartData = { labels, datasets, finishedGames, ranking, gameInfo };
-    
+    evolutionChartData = { labels, datasets, finishedGames, ranking, gameInfo, positions };
+
     // Renderizar legenda customizada
     renderEvolutionLegend(datasets);
-    
+    updateEvolutionControls();
+
     evolutionChartInstance = new Chart(canvas, {
         type: 'line',
         data: {
@@ -2579,7 +2864,9 @@ async function renderEvolutionChart(ranking) {
         },
         options: {
             responsive: true,
-            maintainAspectRatio: true,
+            maintainAspectRatio: false,
+            animation: { duration: 500 },
+            layout: { padding: { top: 10, bottom: 4, right: 10 } },
             plugins: {
                 legend: {
                     display: false // Usar legenda customizada
@@ -2587,35 +2874,34 @@ async function renderEvolutionChart(ranking) {
                 tooltip: {
                     mode: 'index',
                     intersect: false,
-                    backgroundColor: 'rgba(0, 0, 0, 0.9)',
-                    padding: 15,
-                    titleFont: {
-                        size: 14,
-                        weight: 'bold'
-                    },
-                    bodyFont: {
-                        size: 13
-                    },
+                    // Líder primeiro em qualquer modo
+                    itemSort: (a, b) => isPositionMode ? a.parsed.y - b.parsed.y : b.parsed.y - a.parsed.y,
+                    backgroundColor: 'rgba(17, 24, 39, 0.95)',
+                    padding: 12,
+                    cornerRadius: 12,
+                    boxPadding: 4,
+                    titleFont: { size: 13, weight: 'bold' },
+                    bodyFont: { size: 12 },
                     callbacks: {
                         title: function(context) {
-                            // Mostrar data e adversário no título
                             const dataIndex = context[0].dataIndex;
                             if (evolutionChartData && evolutionChartData.gameInfo && evolutionChartData.gameInfo[dataIndex]) {
-                                const gameInfo = evolutionChartData.gameInfo[dataIndex];
-                                return `${gameInfo.date} - vs ${gameInfo.opponent}`;
+                                const info = evolutionChartData.gameInfo[dataIndex];
+                                return `${info.date} · vs ${info.opponent}`;
                             }
                             return context[0].label || '';
                         },
                         label: function(context) {
-                            // Mostrar nome do participante e pontos
-                            const label = context.dataset.label || '';
-                            const value = context.parsed.y || 0;
-                            return `${label}: ${value.toFixed(1)} pontos`;
+                            const ds = context.dataset;
+                            const pts = ds.pointsData[context.dataIndex];
+                            const pos = ds.positionData[context.dataIndex];
+                            return `${pos}º ${ds.label} · ${pts.toFixed(1)} pts`;
                         },
                         labelColor: function(context) {
                             return {
                                 borderColor: context.dataset.borderColor,
-                                backgroundColor: context.dataset.borderColor
+                                backgroundColor: context.dataset.borderColor,
+                                borderRadius: 3
                             };
                         }
                     }
@@ -2623,43 +2909,81 @@ async function renderEvolutionChart(ranking) {
             },
             scales: {
                 y: {
-                    beginAtZero: true,
-                    min: minY,
-                    max: maxY,
-                    grid: {
-                        color: 'rgba(0, 0, 0, 0.05)'
-                    },
+                    reverse: isPositionMode,
+                    min: yRange.min,
+                    max: yRange.max,
+                    grid: { color: 'rgba(0, 0, 0, 0.05)' },
+                    border: { display: false },
                     ticks: {
-                        font: {
-                            size: 11,
-                            weight: '600'
-                        },
-                        color: '#666',
-                        stepSize: maxY > 20 ? 5 : 2
+                        font: { size: 11, weight: '600' },
+                        color: '#6b7280',
+                        stepSize: yRange.step,
+                        callback: (value) => isPositionMode ? `${value}º` : Math.round(value)
                     }
                 },
                 x: {
-                    grid: {
-                        display: false
-                    },
+                    grid: { display: false },
                     ticks: {
-                        font: {
-                            size: 11,
-                            weight: '600'
-                        },
-                        color: '#666',
-                        maxRotation: 45,
-                        minRotation: 45
+                        font: { size: 11, weight: '600' },
+                        color: '#6b7280',
+                        maxRotation: 0,
+                        autoSkip: true,
+                        maxTicksLimit: 8
                     }
                 }
             },
             interaction: {
-                mode: 'nearest',
+                mode: 'index',
                 axis: 'x',
                 intersect: false
             }
         }
     });
+}
+
+// Faixa do eixo Y conforme o modo (pontos ou posição) e as linhas visíveis
+function getEvolutionYRange(datasets, totalParticipants) {
+    if (evolutionMode === 'position') {
+        return { min: 1, max: Math.max(totalParticipants, 2), step: 1 };
+    }
+    let minY = Infinity;
+    let maxY = -Infinity;
+    datasets.forEach(ds => {
+        if (ds.hidden) return;
+        ds.data.forEach(v => {
+            if (v < minY) minY = v;
+            if (v > maxY) maxY = v;
+        });
+    });
+    if (!isFinite(minY)) { minY = 0; maxY = 10; }
+    const pad = (maxY - minY) * 0.08 || 1;
+    const span = (maxY + pad) - Math.max(0, minY - pad);
+    const step = span > 400 ? 100 : span > 150 ? 50 : span > 60 ? 20 : span > 20 ? 5 : 2;
+    // Mínimo e máximo múltiplos do passo (senão o Chart.js recalcula o passo e gera decimais)
+    minY = Math.max(0, Math.floor((minY - pad) / step) * step);
+    maxY = Math.ceil((maxY + pad) / step) * step;
+    return { min: minY, max: maxY, step };
+}
+
+// Sincroniza o estado dos botões (modo e atalhos) com as variáveis
+function updateEvolutionControls() {
+    document.querySelectorAll('#evolution-mode-toggle button').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.mode === evolutionMode);
+    });
+    const meBtn = document.getElementById('evolution-quick-me');
+    if (meBtn) meBtn.style.display = currentUser ? '' : 'none';
+}
+
+// Atalhos: Top 5, Só eu, Todos
+function applyEvolutionQuick(kind) {
+    if (!evolutionChartData || !evolutionChartData.ranking) return;
+    evolutionChartData.ranking.forEach((item, index) => {
+        const isMe = !!(currentUser && currentUser.id === item.user.id);
+        if (kind === 'all') evolutionVisibility[item.user.id] = true;
+        else if (kind === 'me') evolutionVisibility[item.user.id] = isMe;
+        else evolutionVisibility[item.user.id] = index < 5 || isMe;
+    });
+    renderEvolutionChart(evolutionChartData.ranking);
 }
 
 // Função para renderizar legenda customizada com interatividade
@@ -2696,9 +3020,10 @@ function toggleDatasetVisibility(index) {
     const dataset = evolutionChartInstance.data.datasets[index];
     const meta = evolutionChartInstance.getDatasetMeta(index);
     
-    // Toggle visibility
+    // Toggle visibility (e lembrar a escolha para os próximos re-renders)
     dataset.hidden = !dataset.hidden;
     meta.hidden = dataset.hidden;
+    if (dataset.userId) evolutionVisibility[dataset.userId] = !dataset.hidden;
     
     // Atualizar legenda
     const legendItem = document.querySelector(`#evolution-legend .legend-item[data-index="${index}"]`);
@@ -2707,27 +3032,11 @@ function toggleDatasetVisibility(index) {
         legendItem.classList.toggle('inactive', dataset.hidden);
     }
     
-    // Recalcular eixo Y baseado nos dados visíveis
-    let minY = 0;
-    let maxY = 0;
-    evolutionChartInstance.data.datasets.forEach((ds, idx) => {
-        if (!ds.hidden) {
-            const dsMax = Math.max(...ds.data);
-            const dsMin = Math.min(...ds.data);
-            if (dsMax > maxY) maxY = dsMax;
-            if (dsMin < minY) minY = dsMin;
-        }
-    });
-    
-    const yRange = maxY - minY;
-    const yPadding = yRange * 0.1 || 1;
-    minY = Math.max(0, minY - yPadding);
-    maxY = maxY + yPadding;
-    maxY = Math.ceil(maxY / 5) * 5;
-    
-    evolutionChartInstance.options.scales.y.min = minY;
-    evolutionChartInstance.options.scales.y.max = maxY;
-    evolutionChartInstance.options.scales.y.ticks.stepSize = maxY > 20 ? 5 : 2;
+    // Recalcular eixo Y baseado nos dados visíveis (no modo posição o eixo é fixo)
+    const yRange = getEvolutionYRange(evolutionChartInstance.data.datasets, evolutionChartData.ranking.length);
+    evolutionChartInstance.options.scales.y.min = yRange.min;
+    evolutionChartInstance.options.scales.y.max = yRange.max;
+    evolutionChartInstance.options.scales.y.ticks.stepSize = yRange.step;
     
     evolutionChartInstance.update();
 }
@@ -2797,6 +3106,24 @@ function setupEvolutionChartFilters() {
             }
         });
     }
+
+    // Alternar entre Pontos e Posição (onclick evita listeners duplicados)
+    document.querySelectorAll('#evolution-mode-toggle button').forEach(btn => {
+        btn.onclick = () => {
+            if (evolutionMode === btn.dataset.mode) return;
+            evolutionMode = btn.dataset.mode;
+            updateEvolutionControls();
+            if (evolutionChartData && evolutionChartData.ranking) {
+                renderEvolutionChart(evolutionChartData.ranking);
+            }
+        };
+    });
+
+    // Atalhos de visibilidade: Top 5 / Só eu / Todos
+    document.querySelectorAll('#evolution-quick button').forEach(btn => {
+        btn.onclick = () => applyEvolutionQuick(btn.dataset.quick);
+    });
+    updateEvolutionControls();
 }
 
 // Função para obter cor baseada no índice
@@ -2866,6 +3193,24 @@ async function renderParticipantCharts(userId) {
         return dateA - dateB;
     });
     
+    // Estatísticas e gráficos novos (cartões, pontos por jogo e radar)
+    const participantRows = getParticipantRows(userBets, finishedGames);
+    renderParticipantStats(userId, participantRows);
+    setupParticipantGamesToggle();
+    renderParticipantGamesChart(participantRows);
+
+    let groupBets = (allEvolutionBets && allEvolutionBets.length) ? allEvolutionBets : bets;
+    if (db) {
+        try {
+            const { collection, getDocs } = window.firebaseFunctions;
+            const allSnapshot = await getDocs(collection(db, 'bets'));
+            groupBets = allSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        } catch (error) {
+            console.error('Erro ao carregar palpites do grupo:', error);
+        }
+    }
+    renderParticipantRadarChart(userId, participantRows, groupBets);
+
     // Gráfico 1: Evolução de Pontos
     renderParticipantEvolutionChart(userId, userBets, finishedGames);
     
@@ -2902,7 +3247,7 @@ function renderParticipantEvolutionChart(userId, userBets, finishedGames) {
         const bet = userBets.find(b => b.gameId === game.id);
         if (bet) {
             const result = calculatePoints(bet, game);
-            cumulativePoints += result.points;
+            cumulativePoints += result.points + getAuditDelta(bet, game);
         }
         points.push(cumulativePoints);
         const gameDate = game.date?.toDate ? game.date.toDate() : new Date(game.date);
@@ -2927,8 +3272,8 @@ function renderParticipantEvolutionChart(userId, userBets, finishedGames) {
                 borderWidth: 3,
                 tension: 0.4,
                 fill: true,
-                pointRadius: 5,
-                pointHoverRadius: 7,
+                pointRadius: 0,
+                pointHoverRadius: 6,
                 pointBackgroundColor: '#c8102e',
                 pointBorderColor: '#ffffff',
                 pointBorderWidth: 2
@@ -2937,10 +3282,18 @@ function renderParticipantEvolutionChart(userId, userBets, finishedGames) {
         options: {
             responsive: true,
             maintainAspectRatio: true,
+            interaction: { mode: 'index', intersect: false },
             plugins: {
                 legend: {
-                    display: true,
-                    position: 'top'
+                    display: false
+                },
+                tooltip: {
+                    backgroundColor: 'rgba(17, 24, 39, 0.95)',
+                    padding: 10,
+                    cornerRadius: 10,
+                    callbacks: {
+                        label: (ctx) => `${ctx.parsed.y.toFixed(1)} pts acumulados`
+                    }
                 }
             },
             scales: {
@@ -3003,9 +3356,10 @@ function renderParticipantChampionshipsChart(userId, userBets, finishedGames) {
             datasets: [{
                 label: 'Pontos',
                 data: data,
-                backgroundColor: labels.map((_, i) => i === 0 ? '#c8102e' : '#000000'),
-                borderColor: labels.map((_, i) => i === 0 ? '#8b0000' : '#333333'),
-                borderWidth: 2
+                backgroundColor: labels.map((_, i) => i === 0 ? '#c8102e' : '#1f2937'),
+                borderRadius: 8,
+                borderSkipped: false,
+                maxBarThickness: 48
             }]
         },
         options: {
@@ -3086,25 +3440,438 @@ function renderParticipantBreakdownChart(userId, userBets, finishedGames) {
             datasets: [{
                 data: data,
                 backgroundColor: [
+                    '#f2b01e',
                     '#c8102e',
-                    '#8b1538',
-                    '#000000',
-                    '#333333',
-                    '#666666'
+                    '#16a34a',
+                    '#3b82f6',
+                    '#64748b'
                 ],
                 borderColor: '#ffffff',
-                borderWidth: 3
+                borderWidth: 3,
+                hoverOffset: 6
             }]
         },
         options: {
             responsive: true,
             maintainAspectRatio: true,
+            cutout: '62%',
             plugins: {
                 legend: {
-                    position: 'bottom'
+                    position: 'bottom',
+                    labels: { usePointStyle: true, boxWidth: 8, font: { size: 12, weight: '600' } }
+                },
+                tooltip: {
+                    backgroundColor: 'rgba(17, 24, 39, 0.95)',
+                    padding: 10,
+                    cornerRadius: 10
                 }
             }
         }
+    });
+}
+
+// ============================================================
+// PÓDIO (topo da Classificação)
+// ============================================================
+function renderPodium(ranking) {
+    const el = document.getElementById('podium');
+    if (!el) return;
+    if (!ranking.length || !(ranking[0].total > 0)) {
+        el.innerHTML = '';
+        return;
+    }
+
+    const leader = ranking[0].total;
+    const medals = ['🥇', '🥈', '🥉'];
+    // Ordem visual de pódio: 2º, 1º, 3º
+    const order = [1, 0, 2].filter(i => ranking[i]);
+
+    el.innerHTML = order.map(i => {
+        const item = ranking[i];
+        const diff = leader - item.total;
+        return `
+            <button type="button" class="podium-card podium-${i + 1}" data-user-id="${item.user.id}" title="Ver análise de ${item.user.name}">
+                <span class="podium-medal">${medals[i]}</span>
+                <span class="podium-name">${item.user.name}</span>
+                <span class="podium-points">${item.total.toFixed(1)}<small>pts</small></span>
+                <span class="podium-diff">${i === 0 ? 'Líder' : `−${diff.toFixed(1)} do líder`}</span>
+                ${item.cravudinhas > 0 ? `<span class="podium-trophy">🏆 ${item.cravudinhas}</span>` : ''}
+            </button>
+        `;
+    }).join('');
+
+    el.querySelectorAll('.podium-card').forEach(card => {
+        card.addEventListener('click', () => openParticipantCharts(card.dataset.userId));
+    });
+}
+
+// ============================================================
+// MEUS PALPITES: cartão resumo
+// ============================================================
+let myBetsSummaryRankingRequested = false;
+
+function renderMyBetsSummary() {
+    const el = document.getElementById('my-bets-summary');
+    if (!el) return;
+    if (!currentUser) {
+        el.innerHTML = '';
+        return;
+    }
+
+    // Se o ranking ainda não foi calculado, calcula uma vez (ele chama este render de novo)
+    if (!lastRanking.length && !myBetsSummaryRankingRequested && users.length > 0) {
+        myBetsSummaryRankingRequested = true;
+        calculateRanking();
+    }
+
+    const myBets = bets.filter(b => !b.userId || b.userId === currentUser.id);
+    const pos = lastRanking.findIndex(r => r.user.id === currentUser.id);
+    const me = pos >= 0 ? lastRanking[pos] : null;
+
+    // Aproveitamento: jogos em que pontuou / jogos finalizados com palpite
+    const finished = games.filter(g => g.status === 'finished' && g.flamengoScore !== null && g.flamengoScore !== undefined);
+    let played = 0;
+    let scored = 0;
+    finished.forEach(g => {
+        const b = myBets.find(x => x.gameId === g.id);
+        if (!b) return;
+        played++;
+        if (calculatePoints(b, g).points > 0) scored++;
+    });
+    const rate = played > 0 ? Math.round((scored / played) * 100) : 0;
+
+    // Próximo jogo sem palpite
+    const pending = games
+        .filter(g => g.status === 'upcoming' && !myBets.some(b => b.gameId === g.id))
+        .sort((a, b) => getGameDateObj(a) - getGameDateObj(b));
+    const next = pending[0];
+
+    const leaderGap = me && lastRanking[0] ? lastRanking[0].total - me.total : 0;
+    const positionSub = me
+        ? (pos === 0 ? 'Você lidera! 🔥' : `de ${lastRanking.length} participantes`)
+        : 'calculando…';
+    const pointsSub = me
+        ? (pos === 0
+            ? (lastRanking[1] ? `+${(me.total - lastRanking[1].total).toFixed(1)} sobre o 2º` : 'Sem rivais ainda')
+            : `−${leaderGap.toFixed(1)} do líder`)
+        : '';
+
+    let nextHtml = '';
+    if (next) {
+        const d = getGameDateObj(next);
+        const dateStr = d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+        nextHtml = `
+            <div class="my-summary-next">
+                <div>
+                    <span class="my-summary-next-label">⏳ Falta palpitar</span>
+                    <strong>Flamengo x ${next.opponent || 'Adversário'}</strong>
+                    <span class="my-summary-next-date">${dateStr}${pending.length > 1 ? ` · +${pending.length - 1} jogo(s) sem palpite` : ''}</span>
+                </div>
+                <button type="button" class="btn btn-primary btn-small" id="my-summary-go-games">Palpitar</button>
+            </div>
+        `;
+    } else {
+        nextHtml = `<div class="my-summary-next my-summary-next-ok">✅ Você está em dia com todos os palpites abertos.</div>`;
+    }
+
+    el.innerHTML = `
+        <div class="my-summary-hero">
+            <div class="my-summary-user">
+                <span class="my-summary-avatar">${(currentUser.name || '?').trim().charAt(0).toUpperCase()}</span>
+                <div>
+                    <strong>${currentUser.name || ''}</strong>
+                    <span>${played} palpite(s) em jogos encerrados</span>
+                </div>
+            </div>
+        </div>
+        <div class="my-summary-grid">
+            <div class="my-stat my-stat-primary">
+                <span class="my-stat-label">Posição</span>
+                <span class="my-stat-value">${me ? `${pos + 1}º` : '–'}</span>
+                <span class="my-stat-sub">${positionSub}</span>
+            </div>
+            <div class="my-stat">
+                <span class="my-stat-label">Pontos</span>
+                <span class="my-stat-value">${me ? me.total.toFixed(1) : '–'}</span>
+                <span class="my-stat-sub">${pointsSub}</span>
+            </div>
+            <div class="my-stat">
+                <span class="my-stat-label">Cravadas</span>
+                <span class="my-stat-value">🏆 ${me ? me.cravudinhas : 0}</span>
+                <span class="my-stat-sub">placares exatos</span>
+            </div>
+            <div class="my-stat">
+                <span class="my-stat-label">Aproveitamento</span>
+                <span class="my-stat-value">${rate}%</span>
+                <span class="my-stat-sub">pontuou em ${scored} de ${played}</span>
+                <span class="my-stat-bar"><span style="width:${rate}%"></span></span>
+            </div>
+        </div>
+        ${nextHtml}
+    `;
+
+    const goBtn = document.getElementById('my-summary-go-games');
+    if (goBtn) goBtn.addEventListener('click', () => switchView('games'));
+}
+
+// ============================================================
+// ANÁLISE DO PARTICIPANTE: estatísticas + novos gráficos
+// ============================================================
+let participantGamesRange = '15'; // '15' | 'all'
+let participantGamesRows = [];
+
+// Linhas "um jogo por palpite" já com pontos finais (inclui correção da auditoria)
+function getParticipantRows(userBets, finishedGames) {
+    const rows = [];
+    finishedGames.forEach(game => {
+        const bet = userBets.find(b => b.gameId === game.id);
+        if (!bet) return;
+        const result = calculatePoints(bet, game);
+        const points = Math.round((result.points + getAuditDelta(bet, game)) * 100) / 100;
+        const exact = game.flamengoScore !== null && game.opponentScore !== null &&
+            bet.flamengoScore === game.flamengoScore && bet.opponentScore === game.opponentScore;
+        rows.push({ game, bet, result, points, exact });
+    });
+    return rows;
+}
+
+function renderParticipantStats(userId, rows) {
+    const el = document.getElementById('participant-stats');
+    if (!el) return;
+
+    const pos = lastRanking.findIndex(r => r.user.id === userId);
+    const total = rows.reduce((s, r) => s + r.points, 0);
+    const exacts = rows.filter(r => r.exact).length;
+    const scoredCount = rows.filter(r => r.points > 0).length;
+    const rate = rows.length ? Math.round((scoredCount / rows.length) * 100) : 0;
+    const avg = rows.length ? total / rows.length : 0;
+    const best = rows.reduce((b, r) => (!b || r.points > b.points ? r : b), null);
+
+    let streak = 0;
+    for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i].points > 0) streak++;
+        else break;
+    }
+
+    const cards = [
+        { label: 'Posição', value: pos >= 0 ? `${pos + 1}º` : '–', sub: pos >= 0 ? `de ${lastRanking.length}` : '', primary: true },
+        { label: 'Pontos', value: total.toFixed(1), sub: `${rows.length} jogos` },
+        { label: 'Cravadas', value: `🏆 ${exacts}`, sub: 'placares exatos' },
+        { label: 'Aproveitamento', value: `${rate}%`, sub: `${scoredCount} de ${rows.length}` },
+        { label: 'Média/jogo', value: avg.toFixed(1), sub: 'pontos' },
+        { label: 'Sequência', value: `${streak}`, sub: 'jogos seguidos pontuando' },
+        { label: 'Melhor jogo', value: best ? best.points.toFixed(1) : '–', sub: best ? `vs ${best.game.opponent || 'Adversário'}` : '' }
+    ];
+
+    el.innerHTML = cards.map(c => `
+        <div class="pstat ${c.primary ? 'pstat-primary' : ''}">
+            <span class="pstat-label">${c.label}</span>
+            <span class="pstat-value">${c.value}</span>
+            <span class="pstat-sub">${c.sub}</span>
+        </div>
+    `).join('');
+}
+
+// Pontos por jogo (barras)
+function renderParticipantGamesChart(rows) {
+    const canvas = document.getElementById('participant-games-chart');
+    const placeholder = document.getElementById('participant-games-placeholder');
+    if (!canvas) return;
+
+    participantGamesRows = rows;
+
+    if (participantChartsInstances.games) {
+        participantChartsInstances.games.destroy();
+        participantChartsInstances.games = null;
+    }
+
+    if (rows.length === 0) {
+        canvas.parentElement.style.display = 'none';
+        if (placeholder) placeholder.style.display = 'block';
+        return;
+    }
+    canvas.parentElement.style.display = '';
+    if (placeholder) placeholder.style.display = 'none';
+
+    const shown = participantGamesRange === 'all' ? rows : rows.slice(-15);
+    const labels = shown.map(r => {
+        const d = getGameDateObj(r.game);
+        return d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+    });
+
+    participantChartsInstances.games = new Chart(canvas, {
+        type: 'bar',
+        data: {
+            labels,
+            datasets: [{
+                label: 'Pontos',
+                data: shown.map(r => r.points),
+                backgroundColor: shown.map(r => r.exact ? '#f2b01e' : (r.points > 0 ? '#c8102e' : '#cbd5e1')),
+                borderRadius: 6,
+                borderSkipped: false,
+                maxBarThickness: 28
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { display: false },
+                tooltip: {
+                    backgroundColor: 'rgba(17, 24, 39, 0.95)',
+                    padding: 12,
+                    cornerRadius: 12,
+                    callbacks: {
+                        title: (ctx) => {
+                            const r = shown[ctx[0].dataIndex];
+                            return `vs ${r.game.opponent || 'Adversário'} · ${labels[ctx[0].dataIndex]}`;
+                        },
+                        label: (ctx) => {
+                            const r = shown[ctx.dataIndex];
+                            return [
+                                `Palpite: ${r.bet.flamengoScore} x ${r.bet.opponentScore}`,
+                                `Placar: ${r.game.flamengoScore} x ${r.game.opponentScore}${r.exact ? '  🎯 cravou!' : ''}`,
+                                `Pontos: ${r.points.toFixed(1)}`
+                            ];
+                        }
+                    }
+                }
+            },
+            scales: {
+                y: {
+                    beginAtZero: true,
+                    grid: { color: 'rgba(0, 0, 0, 0.05)' },
+                    border: { display: false },
+                    ticks: { color: '#6b7280', font: { size: 11, weight: '600' } }
+                },
+                x: {
+                    grid: { display: false },
+                    ticks: { color: '#6b7280', font: { size: 10, weight: '600' }, maxRotation: 0, autoSkip: true, maxTicksLimit: 8 }
+                }
+            }
+        }
+    });
+}
+
+// Taxas de acerto por critério (para o radar)
+const RADAR_CATEGORIES = [
+    { key: 'exactScore', label: 'Placar exato' },
+    { key: 'resultPlusGoals', label: 'Resultado + gols' },
+    { key: 'correctResult', label: 'Resultado' },
+    { key: 'correctGoals', label: 'Gols de um time' },
+    { key: 'correctScorers', label: 'Marcadores' }
+];
+
+function getHitRates(betGamePairs) {
+    const total = betGamePairs.length;
+    if (total === 0) return RADAR_CATEGORIES.map(() => 0);
+    return RADAR_CATEGORIES.map(cat => {
+        const hits = betGamePairs.filter(({ bet, game }) => {
+            const d = calculatePoints(bet, game).breakdownDetails;
+            return (d[cat.key] || 0) > 0;
+        }).length;
+        return Math.round((hits / total) * 1000) / 10;
+    });
+}
+
+function renderParticipantRadarChart(userId, rows, allBets) {
+    const canvas = document.getElementById('participant-radar-chart');
+    const placeholder = document.getElementById('participant-radar-placeholder');
+    if (!canvas) return;
+
+    if (participantChartsInstances.radar) {
+        participantChartsInstances.radar.destroy();
+        participantChartsInstances.radar = null;
+    }
+
+    if (rows.length === 0) {
+        canvas.parentElement.style.display = 'none';
+        if (placeholder) placeholder.style.display = 'block';
+        return;
+    }
+    canvas.parentElement.style.display = '';
+    if (placeholder) placeholder.style.display = 'none';
+
+    const userRates = getHitRates(rows.map(r => ({ bet: r.bet, game: r.game })));
+
+    // Média do grupo: média das taxas de cada participante que já tem palpites em jogos encerrados
+    const finishedById = {};
+    games.filter(g => g.status === 'finished').forEach(g => { finishedById[g.id] = g; });
+    const byUser = {};
+    allBets.forEach(b => {
+        const g = finishedById[b.gameId];
+        if (!g) return;
+        (byUser[b.userId] = byUser[b.userId] || []).push({ bet: b, game: g });
+    });
+    const groupRates = RADAR_CATEGORIES.map(() => 0);
+    const participants = Object.values(byUser);
+    participants.forEach(pairs => {
+        getHitRates(pairs).forEach((v, i) => { groupRates[i] += v; });
+    });
+    const groupAvg = groupRates.map(v => participants.length ? Math.round((v / participants.length) * 10) / 10 : 0);
+
+    participantChartsInstances.radar = new Chart(canvas, {
+        type: 'radar',
+        data: {
+            labels: RADAR_CATEGORIES.map(c => c.label),
+            datasets: [
+                {
+                    label: 'Participante',
+                    data: userRates,
+                    borderColor: '#c8102e',
+                    backgroundColor: 'rgba(200, 16, 46, 0.22)',
+                    borderWidth: 2.5,
+                    pointBackgroundColor: '#c8102e',
+                    pointBorderColor: '#ffffff',
+                    pointRadius: 4
+                },
+                {
+                    label: 'Média do grupo',
+                    data: groupAvg,
+                    borderColor: '#64748b',
+                    backgroundColor: 'rgba(100, 116, 139, 0.10)',
+                    borderWidth: 2,
+                    borderDash: [5, 4],
+                    pointRadius: 0
+                }
+            ]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { position: 'bottom', labels: { usePointStyle: true, boxWidth: 8, font: { size: 12, weight: '600' } } },
+                tooltip: {
+                    backgroundColor: 'rgba(17, 24, 39, 0.95)',
+                    padding: 10,
+                    cornerRadius: 10,
+                    callbacks: { label: (ctx) => `${ctx.dataset.label}: ${ctx.parsed.r.toFixed(1)}% dos jogos` }
+                }
+            },
+            scales: {
+                r: {
+                    beginAtZero: true,
+                    angleLines: { color: 'rgba(0,0,0,0.08)' },
+                    grid: { color: 'rgba(0,0,0,0.08)' },
+                    pointLabels: { font: { size: 11, weight: '700' }, color: '#374151' },
+                    ticks: { display: false, backdropColor: 'transparent' }
+                }
+            }
+        }
+    });
+}
+
+// Alternar "Últimos 15 / Todos" no gráfico de pontos por jogo
+function setupParticipantGamesToggle() {
+    document.querySelectorAll('#participant-games-toggle button').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.range === participantGamesRange);
+        btn.onclick = () => {
+            participantGamesRange = btn.dataset.range;
+            document.querySelectorAll('#participant-games-toggle button').forEach(b => {
+                b.classList.toggle('active', b.dataset.range === participantGamesRange);
+            });
+            renderParticipantGamesChart(participantGamesRows);
+        };
     });
 }
 
